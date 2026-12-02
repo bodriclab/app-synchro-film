@@ -77,6 +77,17 @@ La page (HTML/JS/CSS embarqués dans l'app, **aucun CDN**, 100 % hors-ligne) ref
 - **Usage conseillé sur iPhone :** Téléchargez d'abord la copie compatible, puis sélectionnez-la via le bouton de fichier local pour une lecture fluide sans latence réseau.
 - **Fonctionnalités associées :** Avertissement non bloquant en cas de différence de taille de fichier, gestion des formats illisibles avec options de repli, et maintien des sous-titres textuels choisis par l'hôte.
 
+### Lecture plus robuste (v0.8.0)
+
+- Le remux en direct vers Chrome et tous les navigateurs utilise désormais le protocole HTTP Range via un spool partagé, permettant une reprise automatique au bon octet après une coupure.
+- Fin des octets nuls inventés pour Safari : la fin du flux attend la vraie fin du remux avant d'ajouter une boîte MP4 « free ».
+- Ajout d'une surveillance des gels : si l'image n'avance plus pendant 2,5 secondes après le début de la lecture, la page affiche « Flux interrompu, reconnexion… » et relance le flux au bon endroit.
+- Le réveil d'onglet et la reconnexion WebSocket déclenchent également cette vérification de gel.
+- Bascule automatique vers la copie MP4 stable en arrière-plan (fichier seekable avec reprise Range) dès qu'elle est prête, arrêtant ainsi le remux en direct.
+- Amélioration validée par 170 tests (contre 167 précédemment), incluant la reprise après un gel simulé et la gestion de deux lectures simultanées.
+- Attention : non testé sur de vrais appareils (iPhone/Safari réel, mise en veille réelle, gros film sur Wi-Fi saturé).
+- Limites : le système reste sur le remux en direct (protégé par la surveillance) tant que la copie stable n'est pas prête, cette dernière nécessitant de l'espace disque et du temps de traitement chez l'hôte.
+
 ## Utilisation (mode 5 — audio seul vers un navigateur)
 
 Un seul écran (l'hôte) ; l'invité écoute la bande-son dans **ses écouteurs**, depuis **son navigateur**, sans installer l'app (iPhone compris).

@@ -156,3 +156,10 @@ docs/
 - `lib/net/ios_download_handler.dart` – `IosDownloadHandler` : gère les routes `/download`, `/download/status`, `/download/prepare` ; préparation unique par session, fichier temporaire `synchro-ios-<id>.mp4` supprimé par `dispose` ; sert le fichier via `MediaHttpHandler.serve`.
 - `lib/net/remux_http_handler.dart` – `POST /remux/{id}/stop` : arrête le remux en temps réel lorsque la page passe en lecture locale.
 - `web_client/app.js` – `useLocalFile` / `backToStream` : crée un *Object URL*, synchronisation standard sans rechargement, affiche un message d’erreur de décodage, bouton de copie iOS avec état de préparation.
+
+## 12. Ajouts v0.8.0 (mode 4, robustesse du stream)
+
+- `lib/net/remux_http_handler.dart` : le remux est servi en HTTP Range pour tous les navigateurs, un seul spool par `start` (créations sérialisées), plus d'octets nuls inventés pour les lectures en avance.
+- `lib/net/remux_spool.dart` : la boîte MP4 `free` de bourrage n'est renvoyée qu'après la fin réelle de FFmpeg.
+- `web_client/app.js` : `stallWatch` / `recoverStall` relancent le flux si l'image se fige ; bascule automatique vers `/download` dès que la copie MP4 stable est prête.
+- `lib/net/host_server.dart` : `idleTimeout = null` pour ne pas clôturer une connexion de lecture trop tôt.
