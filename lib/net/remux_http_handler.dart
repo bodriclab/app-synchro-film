@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import '../core/http_range.dart';
 import '../core/media_source.dart';
@@ -16,9 +15,9 @@ import 'remux_spool.dart';
 ///   (`offsetMs` = position du film au temps 0 du flux) ;
 /// - `GET /remux/{id}.mp4?token=…&start=ms` → flux MP4 fragmenté (non
 ///   « seekable » : la page recharge avec un autre `start` pour un saut).
-/// - avec `&safari=1` : audio limité à AAC/MP3, et le flux est servi avec
-///   des requêtes `Range` (taille estimée, voir [RemuxSpool]) car Safari
-///   (macOS/iOS) ne lit pas une vidéo sans `Range`.
+/// - le flux est toujours servi avec des requêtes `Range` (taille estimée,
+///   voir [RemuxSpool]) : un seul remux par `start`, reprise au bon octet
+///   après une coupure. `&safari=1` limite en plus l'audio à AAC/MP3.
 ///
 /// Un seul remux tourne à la fois (économie CPU/batterie).
 class RemuxHttpHandler {
@@ -43,7 +42,6 @@ class RemuxHttpHandler {
   final int? Function()? durationMs;
 
   final Map<int, RemuxProbe> _probes = {};
-  FfmpegJob? _current;
   Future<RemuxSpool>? _spool;
 
   String get streamPath => '/remux/$mediaId.mp4';
@@ -96,29 +94,12 @@ class RemuxHttpHandler {
         await res.close();
         return;
       }
-      if (safari) return await _serveRanges(req, start, p);
-      res.headers
-        ..contentType = ContentType('video', 'mp4')
-        ..set(HttpHeaders.acceptRangesHeader, 'none')
-        ..set(HttpHeaders.cacheControlHeader, 'no-store');
-      if (req.method == 'HEAD') {
-        await res.close();
-        return;
-      }
-      await _current?.cancel();
-      await _closeSpool();
-      final input = await ffmpeg.inputFor(media.uri);
-      final job = await ffmpeg.start(
-        remuxArgs(input, start, transcodeAudio: p.transcodeAudio, hevc: p.hevc),
-      );
-      _current = job;
-      try {
-        await res.addStream(job.output);
-        await res.close();
-      } finally {
-        await job.cancel();
-        if (identical(_current, job)) _current = null;
-      }
+      // Tous les navigateurs passent par le spool à plages : une deuxième
+      // requête (sondage Range, relance) ne tue plus le remux en cours, et
+      // une coupure peut reprendre au bon octet. Le flux « addStream » sans
+      // Range était définitivement perdu dès que le TCP se fermait — la
+      // page restait figée sur la dernière image.
+      return await _serveRanges(req, start, p);
     } on HttpException {
       // navigateur parti (saut, onglet fermé)
     } on SocketException {
@@ -156,7 +137,23 @@ class RemuxHttpHandler {
     return (size * frac * 1.1).ceil() + audioRoom + (16 << 20);
   }
 
-  Future<RemuxSpool> _spoolFor(int start, RemuxProbe p) async {
+  Future<void> _spoolGate = Future<void>.value();
+
+  /// Un seul remux à la fois ; les lectures simultanées du même [start]
+  /// partagent le même fichier (pas d'annulation mutuelle).
+  Future<RemuxSpool> _spoolFor(int start, RemuxProbe p) {
+    final result = Completer<RemuxSpool>();
+    _spoolGate = _spoolGate.then((_) async {
+      try {
+        result.complete(await _openSpool(start, p));
+      } catch (e, st) {
+        result.completeError(e, st);
+      }
+    });
+    return result.future;
+  }
+
+  Future<RemuxSpool> _openSpool(int start, RemuxProbe p) async {
     final pending = _spool;
     if (pending != null) {
       try {
@@ -164,27 +161,22 @@ class RemuxHttpHandler {
         if (s.startMs == start && s.error == null && !s.isClosed) return s;
       } catch (_) {}
     }
-    if (!identical(_spool, pending)) return _spoolFor(start, p);
-    final next = () async {
-      if (pending != null) {
-        try {
-          await (await pending).close();
-        } catch (_) {}
-      }
-      await _current?.cancel();
-      _current = null;
-      final input = await ffmpeg.inputFor(media.uri);
-      final job = await ffmpeg.start(
-        remuxArgs(input, start, transcodeAudio: p.transcodeAudio, hevc: p.hevc),
-      );
-      final dir = await _tempDir();
-      return RemuxSpool.begin(
-        startMs: start,
-        job: job,
-        file: File('${dir.path}/synchro-remux-$mediaId-$start.mp4'),
-        totalSize: estimateSize(p, startMs: start),
-      );
-    }();
+    if (pending != null) {
+      try {
+        await (await pending).close();
+      } catch (_) {}
+    }
+    final input = await ffmpeg.inputFor(media.uri);
+    final job = await ffmpeg.start(
+      remuxArgs(input, start, transcodeAudio: p.transcodeAudio, hevc: p.hevc),
+    );
+    final dir = await _tempDir();
+    final next = RemuxSpool.begin(
+      startMs: start,
+      job: job,
+      file: File('${dir.path}/synchro-remux-$mediaId-$start.mp4'),
+      totalSize: estimateSize(p, startMs: start),
+    );
     _spool = next;
     return next;
   }
@@ -226,16 +218,14 @@ class RemuxHttpHandler {
       var pos = from;
       while (pos <= to) {
         final n = math.min(256 << 10, to - pos + 1);
-        Uint8List chunk;
-        if (!spool.isDone && pos > spool.written + 2 * spool.lead) {
-          // Lecture très en avant (fin de fichier) : sans attendre FFmpeg.
-          chunk = Uint8List(n);
-        } else {
-          await spool.waitFor(pos);
-          if (spool.isClosed) throw const HttpException('remux remplacé');
-          chunk = await spool.readAt(reader, pos, n);
-          if (chunk.isEmpty) break;
-        }
+        // Jamais d'octets nuls inventés : Safari/Chrome les mettent en cache
+        // et le décodeur se fige (« plus de signal ») quand il les atteint.
+        // Une requête vers la fin attend la fin réelle du remux, puis la
+        // boîte `free` de bourrage (voir [RemuxSpool.readAt]).
+        await spool.waitFor(pos);
+        if (spool.isClosed) throw const HttpException('remux remplacé');
+        final chunk = await spool.readAt(reader, pos, n);
+        if (chunk.isEmpty) break;
         res.add(chunk);
         await res.flush();
         pos += chunk.length;
@@ -257,8 +247,6 @@ class RemuxHttpHandler {
   }
 
   Future<void> dispose() async {
-    await _current?.cancel();
-    _current = null;
     await _closeSpool();
   }
 

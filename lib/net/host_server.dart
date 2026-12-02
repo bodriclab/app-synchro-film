@@ -44,6 +44,10 @@ class HostServer {
     } on SocketException {
       _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
     }
+    // Un flux remuxé peut durer tout le film ; le délai d'inactivité par
+    // défaut (120 s) clôturait les connexions keep-alive et, selon les
+    // lectures, un flux au ralenti — la page se figeait (« plus de signal »).
+    _server!.idleTimeout = null;
     _server!.listen(_handle, onError: (_) {});
   }
 

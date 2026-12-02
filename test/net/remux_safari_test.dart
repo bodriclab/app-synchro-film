@@ -17,6 +17,8 @@ void main() {
   late HostServer server;
   late RemuxHttpHandler handler;
   final client = HttpClient();
+  var n = 0;
+  late String mediaId;
 
   setUpAll(() async {
     dir = await Directory.systemTemp.createTemp('safari');
@@ -25,9 +27,10 @@ void main() {
 
   Future<void> serve(String film) async {
     server = HostServer(token: 'secret', preferredPort: 0);
+    mediaId = 't${n++}';
     handler = RemuxHttpHandler(
       token: 'secret',
-      mediaId: 'abc',
+      mediaId: mediaId,
       media: MediaRef.file(film),
       ffmpeg: ProcessFfmpegRunner(),
       tempDir: () async => dir,
@@ -86,7 +89,9 @@ void main() {
         channels: 6,
       );
       await serve(film);
-      final (ci, info, _) = await get(url('/remux/abc/info', {'safari': '1'}));
+      final (ci, info, _) = await get(
+        url('/remux/$mediaId/info', {'safari': '1'}),
+      );
       expect(ci, 200);
       final j = jsonDecode(utf8.decode(info)) as Map<String, dynamic>;
       expect(j['videoCodec'], 'hevc');
@@ -94,10 +99,10 @@ void main() {
       expect(j['transcodeAudio'], isTrue);
       expect(j['hevc'], isTrue);
       // Hors Safari, l'Opus passe tel quel.
-      final (_, info2, _) = await get(url('/remux/abc/info'));
+      final (_, info2, _) = await get(url('/remux/$mediaId/info'));
       expect(jsonDecode(utf8.decode(info2))['transcodeAudio'], isFalse);
 
-      final stream = url('/remux/abc.mp4', {'safari': '1'});
+      final stream = url('/remux/$mediaId.mp4', {'safari': '1'});
       final (c1, b1, h1) = await get(stream, range: 'bytes=0-1');
       expect(c1, 206);
       expect(b1.length, 2);
@@ -159,24 +164,26 @@ void main() {
         audioCodec: 'ac3',
       );
       await serve(film);
-      final stream = url('/remux/abc.mp4', {'start': '0', 'safari': '1'});
+      final stream = url('/remux/$mediaId.mp4', {'start': '0', 'safari': '1'});
       final (c, b, _) = await get(stream, range: 'bytes=0-1023');
       expect(c, 206);
       expect(b.length, 1024);
-      final spool = File('${dir.path}/synchro-remux-abc-0.mp4');
+      final spool = File('${dir.path}/synchro-remux-$mediaId-0.mp4');
       expect(spool.existsSync(), isTrue);
 
-      final bad = await (await client.getUrl(url('/remux/abc/stop'))).close();
+      final bad = await (await client.getUrl(url('/remux/$mediaId/stop')))
+          .close();
       await bad.drain<void>();
       expect(bad.statusCode, HttpStatus.methodNotAllowed);
 
       final forbidden = await (await client.postUrl(
-        url('/remux/abc/stop', {'token': 'x'}),
+        url('/remux/$mediaId/stop', {'token': 'x'}),
       )).close();
       await forbidden.drain<void>();
       expect(forbidden.statusCode, HttpStatus.forbidden);
 
-      final ok = await (await client.postUrl(url('/remux/abc/stop'))).close();
+      final ok = await (await client.postUrl(url('/remux/$mediaId/stop')))
+          .close();
       await ok.drain<void>();
       expect(ok.statusCode, HttpStatus.noContent);
       expect(spool.existsSync(), isFalse);
@@ -185,6 +192,72 @@ void main() {
       final (c2, b2, _) = await get(stream, range: 'bytes=0-99');
       expect(c2, 206);
       expect(b2.length, 100);
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'une requête loin dans le fichier n\'invente pas des zéros (boîte free après fin réelle)',
+    () async {
+      final film = await makeTestFilm(
+        dir,
+        name: 'pad.mp4',
+        seconds: 8,
+        audioCodec: 'aac',
+      );
+      await serve(film);
+      final stream = url('/remux/$mediaId.mp4', {'start': '0', 'safari': '1'});
+      final (c0, b0, h0) = await get(stream, range: 'bytes=0-1023');
+      expect(c0, 206);
+      expect(b0.length, 1024);
+      expect(b0.every((x) => x == 0), isFalse);
+      final total = int.parse(
+        h0.value(HttpHeaders.contentRangeHeader)!.split('/').last,
+      );
+      final (c, b, _) = await get(stream, range: 'bytes=${total - 16}-');
+      expect(c, 206);
+      expect(b.length, 16);
+      // Après la fin réelle : boîte free (en-tête ou corps nul), jamais
+      // des zéros *à la place* des vrais octets de média.
+      final (c2, b2, _) = await get(stream, range: 'bytes=0-1023');
+      expect(c2, 206);
+      expect(b2, b0);
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'deux lectures simultanées du même start réutilisent le spool',
+    () async {
+      final film = await makeTestFilm(
+        dir,
+        name: 'share.mkv',
+        seconds: 12,
+        audioCodec: 'ac3',
+      );
+      await serve(film);
+      final stream = url('/remux/$mediaId.mp4', {'start': '0'});
+      final (c0, b0, _) = await get(stream, range: 'bytes=0-1023');
+      expect(c0, 206, reason: utf8.decode(b0, allowMalformed: true));
+      final futures = (
+        get(stream, range: 'bytes=0-2047'),
+        get(stream, range: 'bytes=1024-3071'),
+      );
+      final ra = await futures.$1;
+      final rb = await futures.$2;
+      if (ra.$1 != 206 || rb.$1 != 206) {
+        // ignore: avoid_print
+        print('A ${ra.$1} [${utf8.decode(ra.$2, allowMalformed: true)}]');
+        // ignore: avoid_print
+        print('B ${rb.$1} [${utf8.decode(rb.$2, allowMalformed: true)}]');
+      }
+      expect(ra.$1, 206, reason: 'A ${ra.$1} ${ra.$2.length}o');
+      expect(rb.$1, 206, reason: 'B ${rb.$1} ${rb.$2.length}o');
+      expect(ra.$2.length, 2048);
+      expect(rb.$2.length, 2048);
+      expect(ra.$2.sublist(1024), rb.$2.sublist(0, 1024));
     },
     skip: skip,
     timeout: const Timeout(Duration(minutes: 2)),
