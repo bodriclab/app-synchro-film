@@ -33,7 +33,7 @@
   let useRemux = false, remuxOffset = 0, remuxLoadedAt = -1e9, loading = false;
   // Copie locale du film choisie par l'invité (Object URL) : lecture sans
   // streaming, synchro WebSocket/NTP inchangée.
-  let localUrl = null, localFile = null;
+  let localUrl = null, localFile = null, staticCopy = false;
   // seekLead : avance apprise pour compenser le temps qu'un saut met à
   // s'appliquer pendant la lecture (décodage, mise en mémoire tampon).
   const corr = { correcting: false, lastSeekAt: -1e9, drift: null,
@@ -105,7 +105,11 @@
     hello = m;
     if (m.duration) durationMs = m.duration;
     if (m.mediaName) document.title = m.mediaName + ' — App Synchro Film';
-    if (!first) return;
+    if (!first) {
+      // Reconnexion WebSocket : le flux vidéo a pu être coupé pendant l'interruption.
+      if (state && state.playing) setTimeout(() => stallWatch(), 300);
+      return;
+    }
     // Copie du film sur cet appareil (Wi-Fi local, reprise par Range).
     const dl = $('download');
     if (dl && m.media) {
@@ -117,6 +121,7 @@
     ios.href = '/download' + q();
     ios.hidden = false;
     if (!localUrl) startStream();
+    watchStaticCopy();
   }
 
   // ---------- Source : stream HTTP (direct ou remux) ou fichier local ----------
@@ -126,6 +131,7 @@
     video.playbackRate = 1;
   }
   function startStream() {
+    if (localUrl || staticCopy) return;
     useRemux = !!hello.remux || SAFARI;
     if (useRemux) loadRemux(expected());
     else video.src = hello.media + q();
@@ -227,7 +233,7 @@
       const wasReady = $('iosCopy').dataset.ready === '1';
       showIos(st);
       if (st.state === 'ready' && !wasReady && thenDownload) $('iosCopy').click();
-      else if (st.state === 'ready' && !wasReady) showMessage('Copie compatible iOS prête : touchez « Télécharger copie compatible iOS ».', 6000);
+      else if (st.state === 'ready' && !wasReady && !localUrl && !staticCopy) showMessage('Copie compatible iOS prête : touchez « Télécharger copie compatible iOS ».', 6000);
     } catch (e) {
       const el = $('iosState');
       el.textContent = 'Hôte injoignable.';
@@ -239,6 +245,54 @@
     e.preventDefault();
     iosRequest('prepare', true);
   });
+  // Dès que la copie MP4 stable de l'hôte est prête, on quitte le remux
+  // en direct (une coupure y laissait la page figée) pour un fichier
+  // seekable avec reprise Range.
+  function watchStaticCopy() {
+    if (staticCopy || localUrl) return;
+    // Laisser le remux de lecture démarrer avant de lancer la copie complète
+    // (un seul FFmpeg lourd à la fois sur un téléphone).
+    setTimeout(() => { if (!staticCopy && !localUrl) iosRequest('prepare'); }, 4000);
+    const poll = async () => {
+      if (staticCopy || localUrl) return;
+      try {
+        const r = await fetch('/download/status' + q());
+        const st = await r.json();
+        showIos(st);
+        if (st.state === 'ready') { switchToStatic(); return; }
+        if (st.state === 'error') return;
+      } catch (e) {}
+      iosPoll = setTimeout(poll, 1500);
+    };
+    poll();
+  }
+
+  function switchToStatic() {
+    if (staticCopy || localUrl || !hello) return;
+    staticCopy = true;
+    const t = expected();
+    if (useRemux && hello) {
+      fetch('/remux/' + mediaId() + '/stop' + q(), { method: 'POST' }).catch(() => {});
+    }
+    useRemux = false;
+    remuxOffset = 0;
+    resetCorrection();
+    clearSource();
+    log('static /download');
+    video.src = '/download' + q();
+    const go = () => {
+      video.removeEventListener('loadedmetadata', go);
+      if (t > 0) video.currentTime = t / 1000;
+      if (state && state.playing) {
+        video.play().then(() => { $('unlock').hidden = true; })
+          .catch(() => { $('unlock').hidden = false; });
+      }
+    };
+    video.addEventListener('loadedmetadata', go);
+    showMessage('Copie stable prête : lecture sans conversion en direct.', 4000);
+    if (subs) applySubs();
+  }
+
   $('pickLocal').onclick = () => $('localFile').click();
   $('localFile').addEventListener('change', (e) => {
     const f = e.target.files && e.target.files[0];
@@ -353,10 +407,12 @@
       useRemux = true;
       showMessage('Format non lu directement : conversion à la volée…', 4000);
       loadRemux(expected());
-    } else {
+    } else if (recoveries >= 5) {
       showMessage('Ce navigateur ne sait pas lire ce film (codec vidéo ou audio non '
         + 'pris en charge, ex. HEVC). Essayez Chrome ou Edge récents, ou utilisez '
         + 'l\'app (mode 2).');
+    } else {
+      recoverStall('error');
     }
   });
   ['playing', 'seeked'].forEach((ev) => video.addEventListener(ev, () => {
@@ -461,6 +517,7 @@
       if (corr.correcting) parts.push('correction ' + Math.round(video.playbackRate * 100) + ' %');
       if (clock.rtt !== null) parts.push('RTT ' + Math.round(clock.rtt) + ' ms');
       if (localUrl) parts.push('fichier local');
+      else if (staticCopy) parts.push('copie stable');
       else if (useRemux) parts.push('conversion MP4');
       $('status').textContent = parts.join(' · ');
     }
@@ -497,8 +554,61 @@
       return Array.from(t.track.cues).map((c) => ({ start: c.startTime, end: c.endTime, text: c.text, mode: t.track.mode }));
     }, get useRemux() { return useRemux; }, get remuxOffset() { return remuxOffset; },
     get local() { return localFile ? { name: localFile.name, size: localFile.size } : null; },
-    useLocalFile, backToStream, video, cmd };
+    get staticCopy() { return staticCopy; }, get recoveries() { return recoveries; },
+    recoverStall, useLocalFile, backToStream, video, cmd };
 
-  setInterval(() => { correct(); render(); }, 250);
+  // Surveillance des gels : si l'hôte lit mais l'image n'avance plus
+  // (flux remuxé coupé, onglet réveillé, TCP fermé), on relance le flux
+  // au lieu de rester bloqué sur la dernière image (« plus de signal »).
+  let lastMediaT = 0, lastMediaAt = now(), lastRecoverAt = -1e9, recoveries = 0, everPlayed = false;
+  function recoverStall(reason) {
+    if (localUrl) return;
+    if (now() - lastRecoverAt < 4000 || loading) return;
+    lastRecoverAt = now();
+    recoveries++;
+    log('stall ' + reason + ' t=' + (video.currentTime || 0).toFixed(2));
+    showMessage('Flux interrompu, reconnexion…', 4000);
+    lastMediaAt = now();
+    if (staticCopy) {
+      const t = expected();
+      const src = '/download' + q() + '&r=' + recoveries;
+      video.src = src;
+      const go = () => {
+        video.removeEventListener('loadedmetadata', go);
+        if (t > 0) video.currentTime = t / 1000;
+        if (state && state.playing) video.play().catch(() => {});
+      };
+      video.addEventListener('loadedmetadata', go);
+      return;
+    }
+    if (hello) loadRemux(expected());
+  }
+  function stallWatch() {
+    if (!hello || !state || loading || corr.holdUntil || localUrl) return;
+    if (document.hidden) { lastMediaAt = now(); return; }
+    // Le remux met souvent 2–6 s à produire la première image : ce n'est pas un gel.
+    const t = video.currentTime || 0;
+    const moving = Math.abs(t - lastMediaT) > 0.04 && !video.paused;
+    if (moving) { lastMediaT = t; lastMediaAt = now(); everPlayed = true; return; }
+    if (!state.playing) { lastMediaAt = now(); return; }
+    if (video.seeking || ($('unlock') && !$('unlock').hidden)) { lastMediaAt = now(); return; }
+    // En avance sur l'hôte : on est censés attendre (pas un gel).
+    if (corr.drift != null && corr.drift > 200) { lastMediaAt = now(); return; }
+    // Tant que l'image n'a jamais avancé, c'est un démarrage, pas un gel.
+    if (!everPlayed) { lastMediaAt = now(); return; }
+    if (now() - lastMediaAt > 2500) recoverStall('frozen ' + Math.round(now() - lastMediaAt) + 'ms');
+  }
+  // « waiting » se produit à chaque saut : on ne relance pas le flux pour ça.
+  video.addEventListener('stalled', () => {
+    if (state && state.playing && everPlayed) stallWatch();
+  });
+
+  setInterval(() => { correct(); render(); stallWatch(); }, 250);
   connect();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state && state.playing) {
+      // Réveil d'onglet / téléphone : le flux HTTP a souvent été tué.
+      setTimeout(() => stallWatch(), 400);
+    }
+  });
 })();
