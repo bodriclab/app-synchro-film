@@ -31,6 +31,7 @@
   // ---------- État ----------
   let ws = null, state = null, hello = null, durationMs = null;
   let useRemux = false, remuxOffset = 0, remuxLoadedAt = -1e9, loading = false;
+  let remuxInfo = null, videoCodec = null;
   // Copie locale du film choisie par l'invité (Object URL) : lecture sans
   // streaming, synchro WebSocket/NTP inchangée.
   let localUrl = null, localFile = null, staticCopy = false;
@@ -173,8 +174,8 @@
     }
     // Choix du fichier = geste utilisateur : on tente de démarrer tout de suite.
     if (state && state.playing) {
-      video.play().then(() => { $('unlock').hidden = true; })
-        .catch(() => { $('unlock').hidden = false; });
+      video.play().then(() => { $('unlock').hidden = true; unlockWanted = false; })
+        .catch(() => { $('unlock').hidden = false; unlockWanted = true; });
     }
   }
 
@@ -284,8 +285,8 @@
       video.removeEventListener('loadedmetadata', go);
       if (t > 0) video.currentTime = t / 1000;
       if (state && state.playing) {
-        video.play().then(() => { $('unlock').hidden = true; })
-          .catch(() => { $('unlock').hidden = false; });
+        video.play().then(() => { $('unlock').hidden = true; unlockWanted = false; })
+          .catch(() => { $('unlock').hidden = false; unlockWanted = true; });
       }
     };
     video.addEventListener('loadedmetadata', go);
@@ -348,6 +349,8 @@
       }
       const shiftChanged = remuxOffset !== info.offsetMs;
       remuxOffset = info.offsetMs;
+      remuxInfo = info;
+      videoCodec = info.videoCodec || videoCodec;
       if (subs && shiftChanged) applySubs();
       video.src = '/remux/' + mediaId() + '.mp4' + q('&start=' + start + remuxQ);
       remuxLoadedAt = now();
@@ -407,10 +410,10 @@
       useRemux = true;
       showMessage('Format non lu directement : conversion à la volée…', 4000);
       loadRemux(expected());
+    } else if (video.error && video.error.code === 4) {
+      showUndecodable('le flux a été refusé');
     } else if (recoveries >= 5) {
-      showMessage('Ce navigateur ne sait pas lire ce film (codec vidéo ou audio non '
-        + 'pris en charge, ex. HEVC). Essayez Chrome ou Edge récents, ou utilisez '
-        + 'l\'app (mode 2).');
+      showUndecodable('le flux ne peut pas être lu');
     } else {
       recoverStall('error');
     }
@@ -438,11 +441,12 @@
       // Le démarrage prend du temps : on mesurera l'écart une fois lancé.
       arm('start');
       corr.lastSeekAt = now();
-      video.play().then(() => { $('unlock').hidden = true; })
-        .catch(() => { $('unlock').hidden = false; });
+      video.play().then(() => { $('unlock').hidden = true; unlockWanted = false; })
+        .catch(() => { $('unlock').hidden = false; unlockWanted = true; });
       return;
     }
-    if (!state.playing && !video.paused) video.pause();
+    if (!state.playing && !video.paused && !frameProbeBusy) video.pause();
+    if (!state.playing && video.paused && frameProbeWanted) showFrameIfPaused();
     if (video.readyState < 2 || video.seeking) return;
     if (now() - corr.lastSeekAt < COOLDOWN) return;
     const abs = Math.abs(drift);
@@ -480,7 +484,7 @@
             if (!state || !state.playing) return;
             arm('start');
             corr.lastSeekAt = now();
-            video.play().catch(() => { $('unlock').hidden = false; });
+            video.play().catch(() => { $('unlock').hidden = false; unlockWanted = true; });
           }, drift);
           return;
         }
@@ -535,9 +539,12 @@
     seeking = false;
     if (durationMs) cmd('seek', (e.target.value / 1000) * durationMs);
   });
-  $('unlock').onclick = () => {
-    video.play().then(() => { $('unlock').hidden = true; }).catch(() => {});
-  };
+  // Le bouton ne servait qu'à autoriser la lecture (politique autoplay) :
+  // si l'hôte était en pause, la page remettait aussitôt la vidéo en pause et,
+  // si le flux était rechargé (position en retard), play() était interrompu :
+  // le bouton restait affiché et rien ne semblait se passer. Désormais le
+  // toucher débloque la lecture pour de bon (voir unlockPlayback).
+  $('unlock').onclick = () => unlockPlayback();
   $('full').onclick = () => {
     const el = $('stage');
     if (document.fullscreenElement) document.exitFullscreen();
@@ -554,8 +561,106 @@
       return Array.from(t.track.cues).map((c) => ({ start: c.startTime, end: c.endTime, text: c.text, mode: t.track.mode }));
     }, get useRemux() { return useRemux; }, get remuxOffset() { return remuxOffset; },
     get local() { return localFile ? { name: localFile.name, size: localFile.size } : null; },
-    get staticCopy() { return staticCopy; }, get recoveries() { return recoveries; },
+    get staticCopy() { return staticCopy; }, get recoveries() { return recoveries; }, get videoCodec() { return videoCodec; }, get undecodable() { return undecodableShown; }, get userUnlocked() { return userUnlocked; }, get frameProbes() { return frameProbes; }, get frameProbeBusy() { return frameProbeBusy; },
     recoverStall, useLocalFile, backToStream, video, cmd };
+
+
+  // ---------- v0.8.1 : bouton « Toucher pour démarrer » et vidéo non décodée ----------
+  // userUnlocked : l'utilisateur a touché la page (lecture autorisée ensuite).
+  // unlockWanted : la lecture automatique a été refusée, le bouton est proposé.
+  let userUnlocked = false, unlockWanted = false, frameProbeWanted = false;
+  const unlockBtn = $('unlock');
+
+  function unlockPlayback() {
+    userUnlocked = true;
+    unlockWanted = false;
+    frameProbeWanted = true;
+    frameProbeTries = 0;
+    log('unlock');
+    // Appel dans le geste lui-même : c'est ce qui autorise la lecture.
+    const p = video.play();
+    if (p && p.catch) p.catch((e) => log('unlock play ' + (e && e.name)));
+    // Hôte en pause : la vidéo sera remise en pause par la synchro, mais
+    // l'image doit apparaître (et la position rattraper celle de l'hôte).
+    setTimeout(() => { unlockBtn.hidden = true; correct(); showFrameIfPaused(); checkUndecodable(); }, 50);
+    setTimeout(() => { correct(); showFrameIfPaused(); }, 1200);
+  }
+
+  // Hôte en pause et vidéo en pause : certains navigateurs (mobiles) ne
+  // décodent pas l'image d'une vidéo jamais lue ou rechargée. Une lecture
+  // très brève, autorisée par le toucher précédent, fait apparaître l'image.
+  let frameProbeBusy = false, frameProbeGen = 0, frameProbes = 0, frameProbeTries = 0;
+  function showFrameIfPaused() {
+    if (!frameProbeWanted || frameProbeBusy || !state || state.playing) return;
+    if (frameProbeTries >= 3) { frameProbeWanted = false; return; }
+    if (!video.paused || !video.getAttribute('src') || loading) return;
+    if (video.readyState < 2) { video.addEventListener('loadeddata', showFrameIfPaused, { once: true }); return; }
+    if (video.videoWidth === 0 && video.readyState >= 2 && undecodableShown) { frameProbeWanted = false; return; }
+    frameProbeBusy = true;
+    frameProbes++;
+    frameProbeTries++;
+    const gen = ++frameProbeGen;
+    const src = video.getAttribute('src');
+    let p;
+    try { p = video.play(); } catch (e) { frameProbeBusy = false; return; }
+    const done = () => {
+      if (gen !== frameProbeGen) return;
+      frameProbeBusy = false;
+      if (state && !state.playing && !video.paused) video.pause();
+      // Une image est décodée : inutile de recommencer, sauf rechargement.
+      if (video.videoWidth > 0) frameProbeWanted = false;
+      checkUndecodable();
+    };
+    // Filet : si play() ne répond jamais (flux bloqué), on libère la sonde.
+    setTimeout(() => { if (gen === frameProbeGen && frameProbeBusy) { frameProbeBusy = false; if (state && !state.playing && !video.paused) video.pause(); } }, 2500);
+    if (p && p.then) p.then(() => setTimeout(done, 150), (e) => {
+      if (gen !== frameProbeGen) return;
+      frameProbeBusy = false;
+      log('frame probe ' + (e && e.name));
+      // Interrompu par un rechargement du flux : on réessaiera quand il sera prêt.
+      if (e && e.name === 'AbortError') video.addEventListener('loadeddata', showFrameIfPaused, { once: true });
+    });
+    else setTimeout(done, 150);
+  }
+  video.addEventListener('emptied', () => { if (userUnlocked) { frameProbeWanted = true; frameProbeTries = 0; } });
+
+  // Vidéo non décodée (HEVC/H.265, H.264 10 bits…) : le son avance, l'image
+  // reste noire et aucune erreur n'est signalée par le navigateur.
+  let undecodableShown = false, undecodableSince = 0;
+  function codecLabel() {
+    const c = (videoCodec || '').toLowerCase();
+    if (c === 'hevc' || c === 'h265') return 'HEVC/H.265';
+    if (c === 'h264') return 'H.264';
+    return c ? c.toUpperCase() : '';
+  }
+  function showUndecodable(reason) {
+    if (undecodableShown || localUrl) return;
+    undecodableShown = true;
+    const codec = codecLabel();
+    showMessage('Pas d\'image : ce navigateur ne décode pas la vidéo de ce film'
+      + (codec ? ' (codec ' + codec + ')' : '') + '. Le son et la synchronisation '
+      + 'continuent, mais l\'image reste noire. Essayez un navigateur ou un appareil '
+      + 'qui lit ce codec (Chrome, Edge ou Safari récents), l\'app (mode 1 ou 2), '
+      + 'ou un film en H.264 8 bits.' + (reason ? ' [' + reason + ']' : ''));
+    log('undecodable ' + (reason || ''));
+  }
+  function checkUndecodable() {
+    if (undecodableShown || localUrl || !video.getAttribute('src') || loading) return;
+    if (video.readyState < 1) return;
+    // Piste vidéo présente mais aucune image décodée : videoWidth reste 0.
+    const noPicture = video.videoWidth === 0;
+    if (!noPicture) { undecodableSince = 0; return; }
+    // Laisser le temps au flux d'arriver ; en pause, seulement après un toucher
+    // (avant, le navigateur peut ne pas avoir encore décodé d'image).
+    if (video.paused && !userUnlocked) return;
+    if (!undecodableSince) { undecodableSince = now(); return; }
+    if (now() - undecodableSince < 2500) return;
+    const tracks = video.videoTracks;
+    if (tracks && tracks.length === 0 && video.readyState >= 2 && !videoCodec) return;
+    showUndecodable('');
+  }
+  video.addEventListener('loadedmetadata', () => { undecodableSince = 0; setTimeout(checkUndecodable, 1500); });
+  video.addEventListener('resize', () => { if (video.videoWidth > 0) undecodableSince = 0; });
 
   // Surveillance des gels : si l'hôte lit mais l'image n'avance plus
   // (flux remuxé coupé, onglet réveillé, TCP fermé), on relance le flux
@@ -598,12 +703,22 @@
     if (!everPlayed) { lastMediaAt = now(); return; }
     if (now() - lastMediaAt > 2500) recoverStall('frozen ' + Math.round(now() - lastMediaAt) + 'ms');
   }
+  // Démarrage jamais abouti alors que l'hôte lit et que la lecture est
+  // autorisée : le flux est relancé (la surveillance des gels l'ignorait).
+  let neverStartedAt = 0;
+  function startWatch() {
+    checkUndecodable();
+    if (!hello || !state || loading || localUrl || document.hidden) { neverStartedAt = 0; return; }
+    if (!state.playing || everPlayed || !video.paused || unlockWanted || !video.getAttribute('src')) { neverStartedAt = 0; return; }
+    if (!neverStartedAt) { neverStartedAt = now(); return; }
+    if (now() - neverStartedAt > 8000) { neverStartedAt = 0; recoverStall('never started'); }
+  }
   // « waiting » se produit à chaque saut : on ne relance pas le flux pour ça.
   video.addEventListener('stalled', () => {
     if (state && state.playing && everPlayed) stallWatch();
   });
 
-  setInterval(() => { correct(); render(); stallWatch(); }, 250);
+  setInterval(() => { correct(); render(); stallWatch(); startWatch(); }, 250);
   connect();
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && state && state.playing) {

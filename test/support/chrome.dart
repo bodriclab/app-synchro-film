@@ -44,6 +44,52 @@ class ChromePage {
     return (r['result'] as Map)['result']?['value'];
   }
 
+  /// Script exécuté avant ceux de chaque page chargée ensuite.
+  Future<void> addInitScript(String source) async {
+    await send('Page.enable');
+    await send('Page.addScriptToEvaluateOnNewDocument', {'source': source});
+  }
+
+  Future<void> reload() async {
+    await send('Page.enable');
+    await send('Page.reload');
+  }
+
+  /// Envoie une commande DevTools quelconque (ex. `Input.dispatchTouchEvent`).
+  Future<Map<String, dynamic>> send(
+    String method, [
+    Map<String, dynamic> params = const {},
+  ]) async {
+    final id = ++_id;
+    final c = _pending[id] = Completer();
+    _ws.add(jsonEncode({'id': id, 'method': method, 'params': params}));
+    return c.future.timeout(const Duration(seconds: 10));
+  }
+
+  /// Toucher réel (geste utilisateur reconnu par la politique autoplay).
+  Future<void> tap(num x, num y) async {
+    await send('Input.dispatchTouchEvent', {
+      'type': 'touchStart',
+      'touchPoints': [
+        {'x': x, 'y': y},
+      ],
+    });
+    await send('Input.dispatchTouchEvent', {
+      'type': 'touchEnd',
+      'touchPoints': <Object>[],
+    });
+  }
+
+  /// Touche le centre de l'élément [selector].
+  Future<void> tapElement(String selector) async {
+    final r = await eval(
+      '(() => { const b = document.querySelector(${jsonEncode(selector)})'
+      '.getBoundingClientRect(); return (b.x + b.width / 2) + "," + (b.y + b.height / 2); })()',
+    ) as String;
+    final parts = r.split(',');
+    await tap(double.parse(parts[0]), double.parse(parts[1]));
+  }
+
   Future<void> close() => _ws.close();
 }
 
@@ -57,6 +103,7 @@ class HeadlessChrome {
   static Future<HeadlessChrome> start(
     String chrome, {
     String? userAgent,
+    bool requireGestureForAutoplay = false,
   }) async {
     final dir = await Directory.systemTemp.createTemp('chrome');
     final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -66,7 +113,10 @@ class HeadlessChrome {
       '--headless=new',
       '--no-sandbox',
       '--disable-gpu',
-      '--autoplay-policy=no-user-gesture-required',
+      if (requireGestureForAutoplay)
+        '--autoplay-policy=user-gesture-required'
+      else
+        '--autoplay-policy=no-user-gesture-required',
       '--remote-debugging-port=$port',
       '--user-data-dir=${dir.path}/profile',
       if (userAgent != null) '--user-agent=$userAgent',
