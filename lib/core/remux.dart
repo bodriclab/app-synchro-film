@@ -112,6 +112,7 @@ List<String> remuxArgs(
   int startMs, {
   bool transcodeAudio = false,
   bool hevc = false,
+  String? h264Encoder,
 }) => [
   // `-noaccurate_seek` : l'audio réencodé démarre à la même image clé que la
   // vidéo copiée (sinon il manque ~1 à 4 s de son au début de chaque flux).
@@ -124,9 +125,13 @@ List<String> remuxArgs(
   '0:a:0?',
   '-sn',
   '-dn',
-  '-c:v',
-  'copy',
-  if (hevc) ...['-tag:v', 'hvc1'],
+  if (h264Encoder != null)
+    ...h264TranscodeArgs(h264Encoder)
+  else ...[
+    '-c:v',
+    'copy',
+    if (hevc) ...['-tag:v', 'hvc1'],
+  ],
   if (transcodeAudio) ...[
     '-af',
     kDownmixFilter,
@@ -145,6 +150,57 @@ List<String> remuxArgs(
   '-f',
   'mp4',
   '{out}',
+];
+
+/// Encodeur H.264 disponible sur cette plateforme, ou null.
+///
+/// La variante « min » de ffmpeg-kit n'inclut pas libx264 (GPL) :
+/// - Android : encodeur matériel `h264_mediacodec` (présent dans libavcodec) ;
+/// - Windows : encodeur Media Foundation `h264_mf` (présent dans avcodec) ;
+/// - ailleurs (tests Linux) : libx264 du ffmpeg système s'il existe.
+String? pickH264Encoder({
+  required bool android,
+  required bool windows,
+  required bool Function(String encoder) hasEncoder,
+}) {
+  final candidates = android
+      ? const ['h264_mediacodec', 'libx264']
+      : windows
+      ? const ['h264_mf', 'libx264']
+      : const ['libx264', 'h264_mf', 'h264_mediacodec'];
+  for (final c in candidates) {
+    if (hasEncoder(c)) return c;
+  }
+  return null;
+}
+
+/// Vidéo réencodée en H.264 8 bits (yuv420p), profil Main, lisible partout
+/// dans Chrome. Réglages rapides : le réencodage sur un téléphone est lourd.
+/// Pas d'agrandissement ; au-delà de 1080p, réduction à 1080p.
+/// Une image clé toutes les ~2 s pour des fragments courts.
+List<String> h264TranscodeArgs(String encoder) => [
+  '-vf',
+  "scale=w='min(1920,iw)':h=-2,format=yuv420p",
+  '-c:v',
+  encoder,
+  if (encoder == 'libx264') ...[
+    '-preset',
+    'veryfast',
+    '-tune',
+    'zerolatency',
+    '-profile:v',
+    'main',
+    '-crf',
+    '23',
+  ] else ...[
+    '-b:v',
+    '4M',
+    if (encoder == 'h264_mediacodec') ...['-profile:v', 'main'],
+  ],
+  '-g',
+  '48',
+  '-force_key_frames',
+  'expr:gte(t,n_forced*2)',
 ];
 
 /// Copie téléchargeable lisible par Safari iOS (mode 4, `/download`) :

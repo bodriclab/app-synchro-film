@@ -28,13 +28,20 @@ class RemuxHttpHandler {
     required this.ffmpeg,
     Future<Directory> Function()? tempDir,
     this.durationMs,
-  }) : _tempDir = tempDir ?? (() async => Directory.systemTemp);
+    Future<String?> Function()? h264Encoder,
+  }) : _tempDir = tempDir ?? (() async => Directory.systemTemp),
+       _h264Encoder = h264Encoder ?? defaultH264Encoder;
 
   final String token;
   final String mediaId;
   final MediaRef media;
   final FfmpegRunner ffmpeg;
   final Future<Directory> Function() _tempDir;
+
+  /// Encodeur H.264 de la plateforme (null : conversion impossible).
+  final Future<String?> Function() _h264Encoder;
+  Future<String?>? _encoder;
+  Future<String?> encoder() => _encoder ??= _h264Encoder();
 
   /// Durée du film (ms) si connue : la taille annoncée à Safari est alors
   /// proportionnelle à ce qui reste à lire depuis `start`, sinon le
@@ -90,7 +97,15 @@ class RemuxHttpHandler {
       if (path == infoPath) {
         res.headers.contentType = ContentType.json;
         res.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
-        res.write(jsonEncode(p.toJson()));
+        final enc = await encoder();
+        res.write(
+          jsonEncode({
+            ...p.toJson(),
+            'h264': enc != null,
+            // ignore: use_null_aware_elements
+            if (enc != null) 'h264Encoder': enc,
+          }),
+        );
         await res.close();
         return;
       }
@@ -99,7 +114,21 @@ class RemuxHttpHandler {
       // une coupure peut reprendre au bon octet. Le flux « addStream » sans
       // Range était définitivement perdu dès que le TCP se fermait — la
       // page restait figée sur la dernière image.
-      return await _serveRanges(req, start, p);
+      var h264 = req.uri.queryParameters['h264'] == '1';
+      String? encoderName;
+      if (h264) {
+        encoderName = await encoder();
+        // Aucun encodeur : on sert la copie habituelle (la page affiche alors
+        // le message « codec non décodé »).
+        if (encoderName == null) h264 = false;
+      }
+      return await _serveRanges(
+        req,
+        start,
+        p,
+        h264: h264,
+        encoder: encoderName,
+      );
     } on HttpException {
       // navigateur parti (saut, onglet fermé)
     } on SocketException {
@@ -141,11 +170,18 @@ class RemuxHttpHandler {
 
   /// Un seul remux à la fois ; les lectures simultanées du même [start]
   /// partagent le même fichier (pas d'annulation mutuelle).
-  Future<RemuxSpool> _spoolFor(int start, RemuxProbe p) {
+  Future<RemuxSpool> _spoolFor(
+    int start,
+    RemuxProbe p, {
+    bool h264 = false,
+    String? encoder,
+  }) {
     final result = Completer<RemuxSpool>();
     _spoolGate = _spoolGate.then((_) async {
       try {
-        result.complete(await _openSpool(start, p));
+        result.complete(
+          await _openSpool(start, p, h264: h264, encoder: encoder),
+        );
       } catch (e, st) {
         result.completeError(e, st);
       }
@@ -153,12 +189,22 @@ class RemuxHttpHandler {
     return result.future;
   }
 
-  Future<RemuxSpool> _openSpool(int start, RemuxProbe p) async {
+  Future<RemuxSpool> _openSpool(
+    int start,
+    RemuxProbe p, {
+    bool h264 = false,
+    String? encoder,
+  }) async {
     final pending = _spool;
     if (pending != null) {
       try {
         final s = await pending;
-        if (s.startMs == start && s.error == null && !s.isClosed) return s;
+        if (s.startMs == start &&
+            s.h264 == h264 &&
+            s.error == null &&
+            !s.isClosed) {
+          return s;
+        }
       } catch (_) {}
     }
     if (pending != null) {
@@ -168,22 +214,37 @@ class RemuxHttpHandler {
     }
     final input = await ffmpeg.inputFor(media.uri);
     final job = await ffmpeg.start(
-      remuxArgs(input, start, transcodeAudio: p.transcodeAudio, hevc: p.hevc),
+      remuxArgs(
+        input,
+        start,
+        transcodeAudio: p.transcodeAudio,
+        hevc: p.hevc,
+        h264Encoder: h264 ? encoder : null,
+      ),
     );
     final dir = await _tempDir();
     final next = RemuxSpool.begin(
       startMs: start,
       job: job,
-      file: File('${dir.path}/synchro-remux-$mediaId-$start.mp4'),
+      file: File(
+        '${dir.path}/synchro-remux-$mediaId-$start${h264 ? '-h264' : ''}.mp4',
+      ),
       totalSize: estimateSize(p, startMs: start),
+      h264: h264,
     );
     _spool = next;
     return next;
   }
 
-  Future<void> _serveRanges(HttpRequest req, int start, RemuxProbe p) async {
+  Future<void> _serveRanges(
+    HttpRequest req,
+    int start,
+    RemuxProbe p, {
+    bool h264 = false,
+    String? encoder,
+  }) async {
     final res = req.response;
-    final spool = await _spoolFor(start, p);
+    final spool = await _spoolFor(start, p, h264: h264, encoder: encoder);
     final total = spool.totalSize;
     res.headers
       ..contentType = ContentType('video', 'mp4')
@@ -255,4 +316,27 @@ class RemuxHttpHandler {
     res.contentLength = 0;
     await res.close();
   }
+}
+
+/// Encodeur H.264 utilisable ici : liste des encodeurs de `ffmpeg` sur
+/// Linux (tests), sinon ceux connus de la variante « min » de ffmpeg-kit.
+Future<String?> defaultH264Encoder() async {
+  Set<String>? listed;
+  if (!Platform.isAndroid && !Platform.isWindows) {
+    try {
+      final r = await Process.run('ffmpeg', ['-hide_banner', '-encoders']);
+      listed = {
+        for (final line in '${r.stdout}'.split('\n'))
+          if (line.trim().split(RegExp(r'\s+')).length >= 2)
+            line.trim().split(RegExp(r'\s+'))[1],
+      };
+    } catch (_) {
+      listed = {};
+    }
+  }
+  return pickH264Encoder(
+    android: Platform.isAndroid,
+    windows: Platform.isWindows,
+    hasEncoder: (e) => listed?.contains(e) ?? true,
+  );
 }

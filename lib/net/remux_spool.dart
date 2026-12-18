@@ -17,7 +17,14 @@ import '../platform/ffmpeg_runner.dart';
 /// FFmpeg est mis en pause quand il a pris [lead] octets d'avance sur la
 /// lecture la plus lointaine (disque et batterie de l'hôte).
 class RemuxSpool {
-  RemuxSpool._(this.startMs, this.file, this.totalSize, this.lead, this._job);
+  RemuxSpool._(
+    this.startMs,
+    this.file,
+    this.totalSize,
+    this.lead,
+    this._job,
+    this.h264,
+  );
 
   /// Démarre l'écriture de [job] dans [file] (écrasé).
   static Future<RemuxSpool> begin({
@@ -26,8 +33,9 @@ class RemuxSpool {
     required File file,
     required int totalSize,
     int lead = 48 << 20,
+    bool h264 = false,
   }) async {
-    final s = RemuxSpool._(startMs, file, totalSize, lead, job);
+    final s = RemuxSpool._(startMs, file, totalSize, lead, job, h264);
     s._out = await file.open(mode: FileMode.write);
     s._sub = job.output.listen(
       s._onData,
@@ -39,6 +47,9 @@ class RemuxSpool {
   }
 
   final int startMs;
+
+  /// Vidéo réencodée en H.264 (sinon copiée).
+  final bool h264;
   final File file;
 
   /// Taille annoncée au navigateur (fixe pour toute la vie du spool).

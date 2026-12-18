@@ -66,6 +66,8 @@ void main() {
       ' status: document.getElementById("status").textContent,'
       ' playing: synchroFilm.state && synchroFilm.state.playing,'
       ' codec: synchroFilm.videoCodec, staticCopy: synchroFilm.staticCopy,'
+      ' h264Mode: synchroFilm.h264Mode, src: synchroFilm.video.getAttribute("src"),'
+      ' staticSkipped: synchroFilm.staticSkipped, trace: synchroFilm.trace,'
       ' ua: navigator.userAgent})',
     ) as String,
   ) as Map<String, dynamic>;
@@ -173,7 +175,7 @@ void main() {
   );
 
   test(
-    'HEVC non décodé : message clair au lieu d\'un écran noir muet',
+    'HEVC : navigateur sans HEVC → conversion H.264 par l\'hôte, image visible et synchro',
     () async {
       final film = await makeTestFilm(
         dir,
@@ -189,31 +191,215 @@ void main() {
         host.endpointFor('127.0.0.1').toUri().toString(),
       );
       try {
+        final hevc = await page.eval(
+          'document.createElement("video").canPlayType(\'video/mp4; codecs="hvc1.1.6.L93.B0"\')',
+        );
+        if (hevc != '') {
+          markTestSkipped('ce Chrome décode le HEVC');
+          return;
+        }
         await keepCopyPreparing(page);
         await waitConnected(host);
         await Future<void>.delayed(const Duration(seconds: 2));
         await host.pause();
         await Future<void>.delayed(const Duration(seconds: 5));
         var s = await snap(page);
-        if ((s['vw'] as num) > 0) {
+        expect(s['unlockShown'], isTrue, reason: '$s');
+        await page.tapElement('#unlock');
+        final t0 = DateTime.now();
+        for (var i = 0; i < 60; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          s = await snap(page);
+          if ((s['vw'] as num) > 0) break;
+        }
+        // ignore: avoid_print
+        print(
+          'HEVC→H.264 : image après ${DateTime.now().difference(t0).inMilliseconds} ms : $s',
+        );
+        expect(
+          s['h264Mode'],
+          isTrue,
+          reason: 'pas de conversion demandée : $s',
+        );
+        expect(s['src'] as String, contains('h264=1'), reason: '$s');
+        expect(s['vw'], greaterThan(0), reason: 'aucune image décodée : $s');
+        expect(s['unlockShown'], isFalse, reason: '$s');
+        expect(
+          s['msg'] as String,
+          isNot(contains('Pas d\'image')),
+          reason: '$s',
+        );
+        expect(s['codec'], 'hevc');
+        expect(
+          (s['drift'] as num).abs(),
+          lessThan(500),
+          reason: 'position non rattrapée : $s',
+        );
+
+        await host.play();
+        Map<String, dynamic> last = {};
+        for (var i = 0; i < 60; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          last = await snap(page);
+          final d = last['drift'] as num?;
+          if (last['paused'] == false && d != null && d.abs() < 150) break;
+        }
+        expect(last['paused'], isFalse, reason: '$last');
+        expect((last['drift'] as num).abs(), lessThan(150), reason: '$last');
+        expect(last['vw'], greaterThan(0), reason: '$last');
+      } finally {
+        await page.close();
+        await host.close();
+      }
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'HEVC en lecture : image visible, et la copie stable (HEVC) ne remplace pas le flux H.264',
+    () async {
+      final film = await makeTestFilm(
+        dir,
+        name: 'hevc2.mkv',
+        seconds: 120,
+        audioCodec: 'ac3',
+        videoCodec: 'libx265',
+      );
+      final host = await startHost(film);
+      await host.seekTo(10000);
+      await host.play();
+      final page = await browser!.open(
+        host.endpointFor('127.0.0.1').toUri().toString(),
+      );
+      try {
+        final hevc = await page.eval(
+          'document.createElement("video").canPlayType(\'video/mp4; codecs="hvc1.1.6.L93.B0"\')',
+        );
+        if (hevc != '') {
           markTestSkipped('ce Chrome décode le HEVC');
           return;
         }
-        expect(s['unlockShown'], isTrue, reason: '$s');
-        await page.tapElement('#unlock');
-        var shown = false;
-        for (var i = 0; i < 40; i++) {
+        await waitConnected(host);
+        await Future<void>.delayed(const Duration(seconds: 3));
+        var s = await snap(page);
+        if (s['unlockShown'] == true) await page.tapElement('#unlock');
+        for (var i = 0; i < 80; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 250));
           s = await snap(page);
-          if ((s['msg'] as String).contains('Pas d\'image')) {
-            shown = true;
-            break;
-          }
+          if ((s['vw'] as num) > 0) break;
         }
-        expect(shown, isTrue, reason: 'aucun message : $s');
-        expect(s['msg'] as String, contains('HEVC'));
-        expect(s['unlockShown'], isFalse, reason: '$s');
-        expect(s['codec'], 'hevc');
+        // ignore: avoid_print
+        print('HEVC lecture : $s');
+        expect(s['h264Mode'], isTrue, reason: '$s');
+        expect(s['vw'], greaterThan(0), reason: '$s');
+        // Laisser la copie stable se terminer puis être proposée.
+        await Future<void>.delayed(const Duration(seconds: 8));
+        s = await snap(page);
+        final dl = await page.eval(
+          'fetch("/download/status" + location.search).then(r => r.text())',
+          awaitPromise: true,
+        );
+        // ignore: avoid_print
+        print('copie stable : $dl');
+        expect('$dl', contains('"ready"'), reason: 'copie stable pas prête');
+        expect(
+          s['staticCopy'],
+          isFalse,
+          reason: 'passé sur la copie HEVC : $s',
+        );
+        expect(s['src'] as String, contains('h264=1'), reason: '$s');
+        expect(s['vw'], greaterThan(0), reason: '$s');
+        expect((s['drift'] as num).abs(), lessThan(300), reason: '$s');
+      } finally {
+        await page.close();
+        await host.close();
+      }
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'H.264 : aucune conversion demandée (copie simple conservée)',
+    () async {
+      final film = await makeTestFilm(
+        dir,
+        name: 'h264b.mkv',
+        seconds: 60,
+        audioCodec: 'ac3',
+      );
+      final host = await startHost(film);
+      await host.play();
+      final page = await browser!.open(
+        host.endpointFor('127.0.0.1').toUri().toString(),
+      );
+      try {
+        await waitConnected(host);
+        await Future<void>.delayed(const Duration(seconds: 6));
+        final s = await snap(page);
+        expect(s['h264Mode'], isFalse, reason: '$s');
+        expect(s['src'] as String, isNot(contains('h264=1')), reason: '$s');
+      } finally {
+        await page.close();
+        await host.close();
+      }
+    },
+    skip: skip,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'Détection réactive : codec annoncé lisible mais aucune image décodée → conversion H.264',
+    () async {
+      final film = await makeTestFilm(
+        dir,
+        name: 'hevc3.mkv',
+        seconds: 120,
+        audioCodec: 'ac3',
+        videoCodec: 'libx265',
+      );
+      final host = await startHost(film);
+      await host.seekTo(20000);
+      await host.play();
+      final page = await browser!.open(
+        host.endpointFor('127.0.0.1').toUri().toString(),
+      );
+      try {
+        // Le navigateur prétend savoir lire le HEVC (canPlayType / MSE),
+        // alors qu'il ne décode aucune image : cas du profil non annoncé.
+        await page.addInitScript(r"""
+          (() => {
+            const real = HTMLMediaElement.prototype.canPlayType;
+            HTMLMediaElement.prototype.canPlayType = function (t) {
+              return /hv|hev/i.test(t) ? 'maybe' : real.call(this, t);
+            };
+            if (window.MediaSource) {
+              const rs = MediaSource.isTypeSupported.bind(MediaSource);
+              MediaSource.isTypeSupported = (t) => /hv|hev/i.test(t) ? true : rs(t);
+            }
+          })()
+        """);
+        await page.reload();
+        await keepCopyPreparing(page);
+        await waitConnected(host);
+        await Future<void>.delayed(const Duration(seconds: 3));
+        var s = await snap(page);
+        if (s['unlockShown'] == true) await page.tapElement('#unlock');
+        for (var i = 0; i < 60; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          s = await snap(page);
+          if ((s['vw'] as num) > 0 && s['h264Mode'] == true) break;
+        }
+        // ignore: avoid_print
+        print('réactif : $s');
+        expect(
+          (s['trace'] as List).join(' '),
+          contains('h264 request aucune image'),
+          reason: '$s',
+        );
+        expect(s['h264Mode'], isTrue, reason: '$s');
+        expect(s['vw'], greaterThan(0), reason: '$s');
       } finally {
         await page.close();
         await host.close();

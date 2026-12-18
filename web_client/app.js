@@ -135,7 +135,24 @@
     if (localUrl || staticCopy) return;
     useRemux = !!hello.remux || SAFARI;
     if (useRemux) loadRemux(expected());
-    else video.src = hello.media + q();
+    else {
+      video.src = hello.media + q();
+      // MP4 lu directement : connaître le codec pour détecter tôt un codec
+      // que ce navigateur ne décode pas (ex. HEVC dans Chrome).
+      probeCodecInfo();
+    }
+  }
+
+  async function probeCodecInfo() {
+    if (remuxInfo) return;
+    try {
+      const r = await fetch('/remux/' + mediaId() + '/info' + q('&start=0' + remuxQ));
+      if (!r.ok) return;
+      const info = await r.json();
+      if (!remuxInfo) remuxInfo = info;
+      videoCodec = info.videoCodec || videoCodec;
+      if (proactiveCodecCheck()) requestH264('codec ' + codecLabel());
+    } catch (e) {}
   }
   function clearSource() {
     video.pause();
@@ -260,7 +277,14 @@
         const r = await fetch('/download/status' + q());
         const st = await r.json();
         showIos(st);
-        if (st.state === 'ready') { switchToStatic(); return; }
+        if (st.state === 'ready') {
+          // La copie statique garde le codec d'origine : si ce navigateur ne
+          // le décode pas, y passer ramènerait l'écran noir. On reste alors
+          // sur le flux converti en H.264.
+          if (h264Mode || originalUndecodable) { staticSkipped = true; log('static skipped (h264)'); return; }
+          switchToStatic();
+          return;
+        }
         if (st.state === 'error') return;
       } catch (e) {}
       iosPoll = setTimeout(poll, 1500);
@@ -270,6 +294,9 @@
 
   function switchToStatic() {
     if (staticCopy || localUrl || !hello) return;
+    // La copie statique garde le codec d'origine : ne jamais y passer si ce
+    // navigateur ne le décode pas (l'écran noir reviendrait).
+    if (h264Mode || originalUndecodable) { staticSkipped = true; log('static skipped (h264)'); return; }
     staticCopy = true;
     const t = expected();
     if (useRemux && hello) {
@@ -351,8 +378,14 @@
       remuxOffset = info.offsetMs;
       remuxInfo = info;
       videoCodec = info.videoCodec || videoCodec;
+      if (!h264Mode && !staticCopy) {
+        // Détection proactive : si le codec n'est pas lisible, ce chargement
+        // demande directement le flux converti (pas de second chargement).
+        proactiveCodecCheck();
+        if (h264Mode) showMessage('Conversion de la vidéo en H.264…', 8000);
+      }
       if (subs && shiftChanged) applySubs();
-      video.src = '/remux/' + mediaId() + '.mp4' + q('&start=' + start + remuxQ);
+      video.src = '/remux/' + mediaId() + '.mp4' + q('&start=' + start + remuxQ + h264Q());
       remuxLoadedAt = now();
       corr.lastSeekAt = now();
       corr.correcting = false;
@@ -406,11 +439,12 @@
   video.addEventListener('error', () => {
     if (localUrl) { showLocalError(); return; }
     if (!video.getAttribute('src')) return; // source retirée volontairement
-    if (!useRemux) {
+    if (!useRemux && !staticCopy) {
       useRemux = true;
       showMessage('Format non lu directement : conversion à la volée…', 4000);
       loadRemux(expected());
     } else if (video.error && video.error.code === 4) {
+      if (!h264Mode && requestH264('refusé')) return;
       showUndecodable('le flux a été refusé');
     } else if (recoveries >= 5) {
       showUndecodable('le flux ne peut pas être lu');
@@ -561,9 +595,91 @@
       return Array.from(t.track.cues).map((c) => ({ start: c.startTime, end: c.endTime, text: c.text, mode: t.track.mode }));
     }, get useRemux() { return useRemux; }, get remuxOffset() { return remuxOffset; },
     get local() { return localFile ? { name: localFile.name, size: localFile.size } : null; },
-    get staticCopy() { return staticCopy; }, get recoveries() { return recoveries; }, get videoCodec() { return videoCodec; }, get undecodable() { return undecodableShown; }, get userUnlocked() { return userUnlocked; }, get frameProbes() { return frameProbes; }, get frameProbeBusy() { return frameProbeBusy; },
+    get staticCopy() { return staticCopy; }, get h264Mode() { return h264Mode; }, get staticSkipped() { return staticSkipped; }, get originalUndecodable() { return originalUndecodable; }, get recoveries() { return recoveries; }, get videoCodec() { return videoCodec; }, get undecodable() { return undecodableShown; }, get userUnlocked() { return userUnlocked; }, get frameProbes() { return frameProbes; }, get frameProbeBusy() { return frameProbeBusy; },
     recoverStall, useLocalFile, backToStream, video, cmd };
 
+
+  // ---------- v0.8.1 : conversion en H.264 si le navigateur ne décode pas ----------
+  // h264Mode : la page demande à l'hôte le flux réencodé en H.264 8 bits.
+  let h264Mode = false, staticSkipped = false, originalUndecodable = false, h264Failed = false;
+  const h264Q = () => (h264Mode ? '&h264=1' : '');
+
+  // Types MIME à tester pour le codec annoncé par l'hôte. Le profil exact
+  // n'est pas connu (le sondage de l'hôte ne le donne pas) : on teste les
+  // profils usuels, et la détection réactive (aucune image décodée) couvre
+  // les cas particuliers comme H.264 High 10 bits.
+  function mimeCandidates(codec) {
+    const c = (codec || '').toLowerCase();
+    if (c === 'hevc' || c === 'h265') return ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'];
+    if (c === 'h264') return ['video/mp4; codecs="avc1.640028"', 'video/mp4; codecs="avc1.4D401E"'];
+    if (c === 'vp9') return ['video/webm; codecs="vp9"', 'video/mp4; codecs="vp09.00.10.08"'];
+    if (c === 'av1') return ['video/mp4; codecs="av01.0.04M.08"'];
+    if (c === 'vp8') return ['video/webm; codecs="vp8"'];
+    if (c === 'mpeg4') return ['video/mp4; codecs="mp4v.20.9"'];
+    return [];
+  }
+  // true = sait lire, false = ne sait pas, null = inconnu.
+  function browserCanDecode(codec) {
+    const mimes = mimeCandidates(codec);
+    if (!mimes.length) return null;
+    let answered = false;
+    for (const m of mimes) {
+      const a = (video.canPlayType && video.canPlayType(m)) || '';
+      let b = '';
+      try { if (window.MediaSource && MediaSource.isTypeSupported) b = MediaSource.isTypeSupported(m) ? 'yes' : ''; } catch (e) {}
+      if (a === 'probably' || a === 'maybe' || b === 'yes') return true;
+      if (a === '') answered = true;
+    }
+    return answered ? false : null;
+  }
+  function hostCanTranscode() {
+    // Ancien hôte sans conversion : champ absent.
+    return !!(remuxInfo && remuxInfo.h264) && !h264Failed;
+  }
+  // Renvoie true si le mode H.264 vient d'être activé.
+  function proactiveCodecCheck() {
+    if (h264Mode || localUrl || staticCopy || !remuxInfo) return false;
+    const can = browserCanDecode(remuxInfo.videoCodec);
+    if (can !== false) return false;
+    originalUndecodable = true;
+    log('codec ' + remuxInfo.videoCodec + ' not supported');
+    if (!hostCanTranscode()) {
+      if (remuxInfo.h264 === false) showUndecodable('l\'hôte ne peut pas convertir en H.264');
+      return false;
+    }
+    h264Mode = true;
+    return true;
+  }
+  // Demande le flux converti en H.264 à partir de la position actuelle.
+  function requestH264(reason) {
+    if (h264Mode || localUrl) return false;
+    if (!hostCanTranscode()) {
+      if (remuxInfo && remuxInfo.h264 === false) {
+        originalUndecodable = true;
+        showUndecodable('l\'hôte ne peut pas convertir en H.264');
+        return true;
+      }
+      return false;
+    }
+    originalUndecodable = true;
+    h264Mode = true;
+    undecodableSince = 0;
+    log('h264 request ' + (reason || ''));
+    showMessage('Conversion de la vidéo en H.264…', 8000);
+    const t = Math.max(0, expected());
+    staticCopy = false; // quitter la copie statique (codec d'origine) le cas échéant
+    useRemux = true;
+    clearSource();
+    loadRemux(t).then(() => {
+      if (state && state.playing) {
+        video.play().then(() => { $('unlock').hidden = true; unlockWanted = false; })
+          .catch(() => { $('unlock').hidden = false; unlockWanted = true; });
+      } else if (userUnlocked) {
+        showFrameIfPaused();
+      }
+    });
+    return true;
+  }
 
   // ---------- v0.8.1 : bouton « Toucher pour démarrer » et vidéo non décodée ----------
   // userUnlocked : l'utilisateur a touché la page (lecture autorisée ensuite).
@@ -657,7 +773,8 @@
     if (now() - undecodableSince < 2500) return;
     const tracks = video.videoTracks;
     if (tracks && tracks.length === 0 && video.readyState >= 2 && !videoCodec) return;
-    showUndecodable('');
+    if (!h264Mode && requestH264('aucune image')) return;
+    showUndecodable(h264Mode ? 'conversion H.264 sans image' : '');
   }
   video.addEventListener('loadedmetadata', () => { undecodableSince = 0; setTimeout(checkUndecodable, 1500); });
   video.addEventListener('resize', () => { if (video.videoWidth > 0) undecodableSince = 0; });
@@ -686,7 +803,10 @@
       video.addEventListener('loadedmetadata', go);
       return;
     }
-    if (hello) loadRemux(expected());
+    if (hello) {
+      if (staticCopy && h264Mode) { staticCopy = false; useRemux = true; }
+      loadRemux(expected());
+    }
   }
   function stallWatch() {
     if (!hello || !state || loading || corr.holdUntil || localUrl) return;
